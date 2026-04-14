@@ -1,0 +1,305 @@
+// ==UserScript==
+// @name         AutoYxlearning (API优先 挂机快进版 v2.4)
+// @version      2.4.0
+// @description  开盖即食，跳过你的人生。深度调用 API，进入黑屏挂机模式，新增实时进度与拦截弹窗计数，自动将进度拖拽至历史最远点。
+// @match        http*://*.yxlearning.com/learning/*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+    console.clear();
+
+    // ================= 全局变量 =================
+    let intervalID = null;
+    let uiUpdateIntervalID = null; // 专门负责更新 UI 进度的定时器
+    let displayTimeout = null;
+    let currentVideoId = null;
+    let skipCount = 0; // 全局统计拦截弹窗次数
+
+    // ================= 辅助工具 =================
+
+    /**
+     * 时间格式化 (秒 -> hh:mm:ss 或 mm:ss)
+     */
+    function formatTime(sec) {
+        if (isNaN(sec) || sec < 0) return "00:00";
+        sec = Math.floor(sec);
+        let m = Math.floor(sec / 60);
+        let s = sec % 60;
+        let h = Math.floor(m / 60);
+        m = m % 60;
+
+        let timeStr = (m < 10 ? '0' + m : m) + ':' + (s < 10 ? '0' + s : s);
+        if (h > 0) {
+            timeStr = (h < 10 ? '0' + h : h) + ':' + timeStr;
+        }
+        return timeStr;
+    }
+
+    // ================= 核心功能函数 =================
+
+    /**
+     * UI 状态显示提示 (左侧导航栏)
+     */
+    function displays(msg, isRunning = true) {
+        const titleSpan = document.querySelector("#rzBtn > span.title.font-w7");
+        if (!titleSpan) return;
+
+        titleSpan.innerText = msg;
+        const statusText = isRunning ? "◤◤自动答题中◢◢" : "已停止";
+
+        if (displayTimeout) clearTimeout(displayTimeout);
+        displayTimeout = setTimeout(() => {
+            const span = document.querySelector("#rzBtn > span.title.font-w7");
+            if (span) span.innerText = statusText;
+        }, 2000);
+    }
+
+    /**
+     * 【UI】更新黑屏挂机面板上的进度和次数
+     */
+    function updateBlackScreenUI() {
+        const player = window.baiJiaYunPlayer;
+        if (!player) return;
+
+        let current = 0;
+        let total = 0;
+
+        // 兼容百家云底层不同版本的时间获取方式
+        if (typeof player.getCurrentTime === 'function') current = player.getCurrentTime();
+        else if (player.video && typeof player.video.currentTime !== 'undefined') current = player.video.currentTime;
+        else current = player.currentTime || 0;
+
+        if (typeof player.getDuration === 'function') total = player.getDuration();
+        else if (player.video && typeof player.video.duration !== 'undefined') total = player.video.duration;
+        else total = player.duration || 0;
+
+        // 更新挂机面板 DOM
+        const progressEl = document.getElementById('custom-progress-text');
+        const barEl = document.getElementById('custom-progress-bar');
+        const skipEl = document.getElementById('custom-skip-text');
+
+        if (progressEl) progressEl.innerText = `播放进度: ${formatTime(current)} / ${formatTime(total)}`;
+        if (barEl && total > 0) barEl.style.width = ((current / total) * 100) + '%';
+        if (skipEl) skipEl.innerText = `已为您拦截弹窗/测验: ${skipCount} 次`;
+    }
+
+    /**
+     * 【UI + API】阻断视频画面，节省资源 (黑屏挂机)
+     */
+    function blockVideoRendering(player) {
+        if (player.options?.audioUrl && !player.inAudioMode && typeof player.toggleAudio === 'function') {
+            player.toggleAudio(1);
+        }
+
+        const bplayerWrap = document.querySelector('.bplayer-wrap');
+        if (bplayerWrap && !document.querySelector('#custom-black-screen')) {
+            // 隐藏原媒体渲染层以节约 GPU
+            const mediaWrap = document.querySelector('.bplayer-media-wrap');
+            if (mediaWrap) {
+                mediaWrap.style.opacity = '0';
+                mediaWrap.style.pointerEvents = 'none';
+            }
+
+            // 绘制挂机黑屏覆盖层 (加入极客风进度条与统计)
+            const blackScreen = document.createElement('div');
+            blackScreen.id = 'custom-black-screen';
+            blackScreen.style.cssText = 'position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 9999; background: #111; display: flex; flex-direction: column; justify-content: center; align-items: center; color: #fff; font-family: monospace;';
+            blackScreen.innerHTML = `
+                <div style="font-size: 22px; font-weight: bold; margin-bottom: 20px; letter-spacing: 2px;">
+                    <span style="display: inline-block; width: 12px; height: 12px; background: #00ff00; border-radius: 50%; margin-right: 8px; box-shadow: 0 0 10px #00ff00; animation: custom-blink 2s infinite;"></span>
+                    自动学习中 · 画面已阻断
+                </div>
+
+                <div style="font-size: 16px; margin-bottom: 8px; color: #ddd;" id="custom-progress-text">播放进度: 00:00 / 00:00</div>
+
+                <div style="width: 400px; max-width: 80%; background: #333; height: 8px; border-radius: 4px; margin: 10px 0; overflow: hidden; box-shadow: inset 0 1px 3px rgba(0,0,0,0.5);">
+                    <div id="custom-progress-bar" style="width: 0%; background: #00ff00; height: 100%; transition: width 1s linear; box-shadow: 0 0 10px #00ff00;"></div>
+                </div>
+
+                <div style="font-size: 15px; margin: 20px 0; color: #ffeb3b; background: rgba(255, 235, 59, 0.1); padding: 6px 16px; border-radius: 20px; border: 1px solid rgba(255, 235, 59, 0.3);" id="custom-skip-text">已为您拦截弹窗/测验: ${skipCount} 次</div>
+
+                <div style="font-size: 12px; color: #666; margin-top: 10px; text-align: center;">当前模式可大幅节省您的 CPU/GPU 与带宽<br/>已自动为您越界快进至历史最远进度</div>
+                <style>
+                    @keyframes custom-blink { 0% { opacity: 1; } 50% { opacity: 0.2; } 100% { opacity: 1; } }
+                </style>
+            `;
+            bplayerWrap.appendChild(blackScreen);
+        }
+    }
+
+    /**
+     * 【API调用】静音、快进、切换画质
+     */
+    function setupPlayerOptimization() {
+        const player = window.baiJiaYunPlayer;
+        if (player) {
+            // 延迟 3 秒，确保视频流数据已完成初次握手（从而能够正确解析最远进度）
+            setTimeout(() => {
+                // 1. 设置静音
+                if (typeof player.setVolume === 'function') player.setVolume(0);
+
+                // 2. 尝试快进到最远进度 (利用平台允许拖拽到已看进度的越界保护机制)
+                if (typeof player.seek === 'function') {
+                    player.seek(99999);
+                    console.log("【API】尝试将进度跳至历史最远点");
+                }
+
+                // 3. 切换最低画质
+                try {
+                    const qList = player.options?.video?.quality || player.qualityList;
+                    if (Array.isArray(qList) && qList.length > 0) {
+                        const lowestQuality = qList[qList.length - 1];
+                        if (player.quality !== lowestQuality.type && typeof player.switchQuality === 'function') {
+                            player.switchQuality({ quality: lowestQuality.type, label: lowestQuality.name });
+                        }
+                    }
+                } catch (e) {}
+
+                // 4. 阻断视频画面并绘制面板
+                blockVideoRendering(player);
+
+            }, 5000);
+        } else {
+            document.querySelector(".pv-volumebtn.pv-icon-volumeon")?.click();
+        }
+        displays("已优化播放设置");
+    }
+
+    /**
+     * 【API调用】维持播放状态
+     */
+    function ensurePlaying() {
+        const player = window.baiJiaYunPlayer;
+        if (player) {
+            if (player.paused && !player.popuping) {
+                player.play();
+            }
+        } else {
+            document.querySelector(".pv-icon-btn-play")?.click();
+        }
+    }
+
+    /**
+     * 【API调用】处理所有系统弹窗 (答题、警告、试看、防拖拽等)
+     */
+    function handlePopups() {
+        const player = window.baiJiaYunPlayer;
+
+        if (player && player.popuping) {
+            const skipBtn = document.querySelector('.bplayer-question-wrap .skip');
+            const commitBtn = document.querySelector('.bplayer-question-wrap .commit');
+            const completeBtn = document.querySelector('.bplayer-question-wrap .complete');
+
+            if (skipBtn) {
+                skipBtn.click();
+                skipCount++;
+                displays("【API】已点击跳过答题");
+                updateBlackScreenUI();
+            }
+            else if (commitBtn && commitBtn.offsetParent !== null) {
+                document.querySelector('.option-item')?.click();
+                commitBtn.click();
+                skipCount++;
+                displays("【API】已提交随机答案");
+                updateBlackScreenUI();
+            }
+            else if (completeBtn && completeBtn.offsetParent !== null) {
+                completeBtn.click();
+            }
+
+            const okBtn = document.querySelector('#okBtn');
+            if (okBtn && okBtn.offsetParent !== null) {
+                okBtn.click();
+                skipCount++;
+                displays("【API】已关闭警告/确认弹窗");
+                updateBlackScreenUI();
+            }
+
+            setTimeout(() => {
+                if (player.paused) player.play();
+            }, 500);
+
+        } else {
+            const legacySkip = document.querySelector(".pv-ask-skip");
+            if (legacySkip) {
+                legacySkip.click();
+                skipCount++;
+                displays("已跳过旧版外挂弹窗");
+                updateBlackScreenUI();
+            }
+        }
+    }
+
+    /**
+     * 核心检测循环
+     */
+    function taskLoop() {
+        const progressEl = document.querySelector("#a > div.clearfix > div > span.font-w7.text-aaa.sum.style.beginstyle > span:nth-child(2)");
+        if (progressEl && parseFloat(progressEl.innerText) >= 100) {
+            clearInterval(intervalID);
+            clearInterval(uiUpdateIntervalID);
+            window.location.replace('http://zzzj.zyk.yxlearning.com/index');
+            return;
+        }
+
+        const player = window.baiJiaYunPlayer;
+        if (player && player.options) {
+            const vid = player.options.vid || player.options.title;
+            if (vid && vid !== currentVideoId) {
+                currentVideoId = vid;
+                setupPlayerOptimization();
+            }
+        }
+
+        handlePopups();
+        ensurePlaying();
+    }
+
+    /**
+     * 启停控制
+     */
+    function startAutoLearning() {
+        if (intervalID) return;
+        displays("已经开始了自动学习！");
+
+        setupPlayerOptimization();
+
+        // 主逻辑循环：每 3 秒检测一次弹窗及状态
+        intervalID = setInterval(taskLoop, 3000);
+        // UI 渲染循环：每秒刷新一次视频进度
+        uiUpdateIntervalID = setInterval(updateBlackScreenUI, 1000);
+    }
+
+    function stopAutoLearning() {
+        if (!intervalID) return;
+
+        clearInterval(intervalID);
+        clearInterval(uiUpdateIntervalID);
+        intervalID = null;
+        uiUpdateIntervalID = null;
+        displays("正在停止", false);
+    }
+
+    // ================= 初始化入口 =================
+
+    function init() {
+        const toggleBtn = document.querySelector("#rzBtn > span.title.font-w7");
+        if (!toggleBtn) {
+            setTimeout(init, 1000);
+            return;
+        }
+
+        toggleBtn.addEventListener('click', function() {
+            if (intervalID) stopAutoLearning();
+            else startAutoLearning();
+        });
+
+        setTimeout(() => startAutoLearning(), 3000);
+        setTimeout(() => window.location.reload(), 2 * 60 * 60 * 1000);
+    }
+
+    init();
+
+})();
